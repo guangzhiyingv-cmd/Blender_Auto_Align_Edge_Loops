@@ -4,6 +4,10 @@
 
 最初为了解决角色模型"换头"时脖子循环边需要手动桥接和雕刻的问题。
 
+## 演示视频
+
+[![B站演示视频](https://i0.hdslb.com/bfs/archive/6807457797ee69fbb93d08f3268e529eacfc8769.jpg@672w_378h_1c.avif)](https://www.bilibili.com/video/BV1pQMJ6UEy1)
+
 ---
 
 ## 功能概览
