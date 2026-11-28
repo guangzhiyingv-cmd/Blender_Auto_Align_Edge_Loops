@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Auto Align Edge Loops",
     "author": "GZYV,Deepseek",
-    "version": (1, 6, 0),
+    "version": (1, 6, 1),
     "blender": (3, 0, 0),
     "location": "View3D > Edit Mode > Sidebar > Edge Loop",
     "description": "Automatically align two edge loops with falloff for smooth transitions. Select two edge loops, click 'Align Edge Loops'.",

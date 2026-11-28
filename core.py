@@ -102,11 +102,26 @@ def arc_lengths(loop, closed):
     return lengths, total
 
 
+def perimeter_center(loop, lengths, total):
+    # Weight segment midpoints by length so dense sections do not bias the center.
+    center = Vector((0.0, 0.0, 0.0))
+    for i, a in enumerate(loop):
+        b = loop[(i + 1) % len(loop)]
+        end = lengths[i + 1] if i + 1 < len(loop) else total
+        center += (a.co + b.co) * ((end - lengths[i]) / (2.0 * total))
+    return center
+
+
 def pair_loops(source, target, closed):
     """Try both traversal directions. Reserve one distinct source per target."""
     target_lengths, target_total = arc_lengths(target, closed)
+    translation = Vector((0.0, 0.0, 0.0))
     if closed:
-        first = min(range(len(source)), key=lambda i: (source[i].co - target[0].co).length_squared)
+        source_lengths, source_total = arc_lengths(source, True)
+        translation = (perimeter_center(target, target_lengths, target_total)
+                       - perimeter_center(source, source_lengths, source_total))
+        start = target[0].co - translation
+        first = min(range(len(source)), key=lambda i: (source[i].co - start).length_squared)
         forward = source[first:] + source[:first]
         reverse = forward[:1] + forward[:0:-1]
     else:
@@ -126,7 +141,7 @@ def pair_loops(source, target, closed):
             anchors.append(right)
         if not closed:
             anchors[-1] = len(path) - 1
-        cost = sum((path[i].co - v.co).length_squared for i, v in zip(anchors, target))
+        cost = sum((path[i].co - v.co + translation).length_squared for i, v in zip(anchors, target))
         if cost < best_cost:
             best_cost = cost
             best = path, anchors, lengths, total
@@ -243,31 +258,40 @@ def seam_normals(pairs, gaps, rings, factor):
         normals[a] = normals[b] = normal
     for v, left, right, t in gaps:
         normals[v] = normals[left].lerp(normals[right], t).normalized()
+    corner_blends = {}
+    if factor == 0:
+        return normals, corner_blends
     for ring, previous, following in neighbor_rings(normals, rings):
         for v in following:
             parents = [e.other_vert(v) for e in v.link_edges if e.other_vert(v) in previous]
             average = sum((normals[p] for p in parents), Vector((0, 0, 0))) / len(parents)
-            normals[v] = v.normal.lerp(average, factor / ring).normalized()
-    return normals
+            influence = factor / ring
+            normals[v] = v.normal.lerp(average, influence).normalized()
+            corner_blends[v] = (average, influence)
+    return normals, corner_blends
 
 
-def write_normals(mesh, normals):
+def write_normals(mesh, normals, corner_blends):
     # Mesh custom normals must be written after the edit BMesh has been flushed.
     bpy.ops.object.mode_set(mode='OBJECT')
     try:
         if hasattr(mesh, "use_auto_smooth"):
             mesh.use_auto_smooth = True
-        if mesh.has_custom_normals:
+        original = []
+        if mesh.has_custom_normals or corner_blends:
             if hasattr(mesh, "corner_normals"):
-                values = [n.vector.copy() for n in mesh.corner_normals]
+                original = [n.vector.copy() for n in mesh.corner_normals]
             else:
                 mesh.calc_normals_split()
-                values = [loop.normal.copy() for loop in mesh.loops]
-        else:
-            values = [(0.0, 0.0, 0.0)] * len(mesh.loops)
+                original = [loop.normal.copy() for loop in mesh.loops]
+        values = original.copy() if mesh.has_custom_normals else [(0, 0, 0)] * len(mesh.loops)
         for loop in mesh.loops:
-            if loop.vertex_index in normals:
-                values[loop.index] = normals[loop.vertex_index]
+            index = loop.vertex_index
+            if index in corner_blends:
+                average, influence = corner_blends[index]
+                values[loop.index] = original[loop.index].lerp(average, influence).normalized()
+            elif index in normals:
+                values[loop.index] = normals[index]
         mesh.normals_split_custom_set(values)
         mesh.update()
     finally:
@@ -325,8 +349,9 @@ def align_edge_loops(context, falloff_type='SMOOTH', falloff_radius_factor=10.0,
                                     weight_smooth_factor, weight_seam_strength))
     bm.normal_update()
     normals = {}
+    corner_blends = {}
     if smooth_normals_enabled:
-        normals = seam_normals(pairs, gaps, normal_smooth_rings, normal_smooth_factor)
+        normals, corner_blends = seam_normals(pairs, gaps, normal_smooth_rings, normal_smooth_factor)
         parts.append("normals")
     if postprocess_enabled:
         local, welded = postprocess(bm, pairs, gaps, merge_dist)
@@ -342,7 +367,8 @@ def align_edge_loops(context, falloff_type='SMOOTH', falloff_radius_factor=10.0,
     bm.select_history.clear()
     bmesh.update_edit_mesh(mesh, destructive=postprocess_enabled)
     if indexed:
-        write_normals(mesh, indexed)
+        indexed_blends = {v.index: blend for v, blend in corner_blends.items() if v.is_valid}
+        write_normals(mesh, indexed, indexed_blends)
     return True, ", ".join(parts)
 
 

@@ -138,6 +138,62 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(before, [v.co for v in fixed])
         self.assertGreater((bm.verts[8].co - neighbor).length, 0)
 
+    def test_translated_closed_loop_preserves_vertex_correspondence(self):
+        first = circle(8, 0)
+        offset = Vector((-3, 4, 0.2))
+        second = [Vector(co) + offset for co in first]
+        _, bm = self.mesh(first, second)
+        bm.select_history.add(bm.verts[16])
+        self.assertEqual(bpy.ops.mesh.auto_align_loops(), {'FINISHED'})
+        for i, expected in enumerate(second):
+            self.assertLess((bm.verts[i].co - expected).length, 1e-5)
+
+    def test_zero_outer_normal_falloff_preserves_custom_corners(self):
+        measured = []
+        for factor in (None, 0.0, 0.01):
+            if bpy.context.edit_object:
+                bpy.ops.object.mode_set(mode='OBJECT')
+            bpy.ops.object.select_all(action='DESELECT')
+            obj, _ = self.mesh(circle(8, 0), circle(4, 0.05), custom=True)
+            self.options.apply_falloff = False
+            self.options.smooth_normals_enabled = factor is not None
+            self.options.normal_smooth_factor = factor or 0.0
+            self.assertEqual(bpy.ops.mesh.auto_align_loops(), {'FINISHED'})
+            bpy.ops.object.mode_set(mode='OBJECT')
+            measured.append([obj.data.corner_normals[loop.index].vector.copy()
+                             for loop in obj.data.loops if 8 <= loop.vertex_index < 16])
+        self.assertTrue(measured[0])
+        for values, tolerance in zip(measured[1:], (0.001, 0.025)):
+            self.assertLess(max((a - b).length for a, b in zip(measured[0], values)), tolerance)
+
+    def test_reduced_weld_is_manifold_at_seam(self):
+        obj, _ = self.mesh(circle(8, 0), circle(4, 0.05))
+        self.assertEqual(bpy.ops.mesh.reduce_loop_a(), {'FINISHED'})
+        self.options.postprocess_enabled = True
+        self.assertEqual(bpy.ops.mesh.auto_align_loops(), {'FINISHED'})
+        bm = bmesh.from_edit_mesh(obj.data)
+        seam = [e for e in bm.edges if all(abs(v.co.z - 0.05) < 1e-6 for v in e.verts)]
+        self.assertEqual(len(seam), 4)
+        self.assertTrue(all(e.is_manifold for e in seam))
+
+    def test_normals_preserve_multi_object_edit_session(self):
+        other, _ = self.mesh(circle(4, 0), circle(4, 0.05))
+        bpy.ops.object.mode_set(mode='OBJECT')
+        obj, _ = self.mesh(circle(8, 0), circle(4, 0.05))
+        session = {item.name for item in bpy.context.objects_in_mode}
+        self.assertEqual(session, {other.name, obj.name})
+        other_mesh = bmesh.from_edit_mesh(other.data)
+        other_mesh.verts.ensure_lookup_table()
+        other_mesh.verts[0].select_set(True)
+        self.options.smooth_normals_enabled = True
+        self.assertEqual(bpy.ops.mesh.auto_align_loops(), {'FINISHED'})
+        self.assertEqual(session, {item.name for item in bpy.context.objects_in_mode})
+        self.assertEqual(obj, bpy.context.edit_object)
+        other_mesh = bmesh.from_edit_mesh(other.data)
+        other_mesh.verts.ensure_lookup_table()
+        self.assertTrue(other_mesh.verts[0].select)
+        self.assertFalse(other.data.has_custom_normals)
+
     def test_weights_and_locks(self):
         obj, bm = self.mesh(circle(8, 0), circle(4, 0.05))
         locked = obj.vertex_groups.new(name="Locked")
