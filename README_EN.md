@@ -1,4 +1,4 @@
-﻿# Auto Align Edge Loops
+# Auto Align Edge Loops
 
 A Blender addon for automatically aligning two edge loops in Edit Mode, with falloff displacement, weight smoothing, normal smoothing, and post-processing.
 
@@ -22,10 +22,10 @@ Snap edge loop A onto edge loop B. Four optional steps run in sequence:
 
 | Step | Description |
 |------|-------------|
-| **Position Falloff** | BFS outward from A; displace nearby vertices weighted by distance |
-| **Weight Smoothing** | Average mapped A↔B weights → interpolate unmapped A → BFS outward |
+| **Position Falloff** | Propagate from A along the mesh, keeping B fixed and displacing nearby vertices by distance |
+| **Weight Smoothing** | Blend unlocked A↔B weights at the seam → interpolate unmapped A → BFS outward |
 | **Normal Smoothing** | Same logic applied to normals, written as Custom Split Normals |
-| **Post-Process** | Triangulate affected faces → Smooth Vectors |
+| **Post-Process** | Weld matched pairs, triangulate nearby faces and smooth the seam area |
 
 Each step can be toggled independently with adjustable parameters.
 
@@ -33,13 +33,13 @@ Each step can be toggled independently with adjustable parameters.
 
 ## Installation
 
-1. Copy the `auto_align_edge_loops` folder into Blender'\''s addons directory:
+1. Copy the `auto_align_edge_loops` folder into Blender's addons directory:
 
    ```
    %APPDATA%\Blender Foundation\Blender\4.x\scripts\addons\
    ```
 
-   Or install via **Edit → Preferences → Add-ons → Install…** with the zip archive.
+   Or install via **Install from Disk…** (older versions: **Install…**) in add-on preferences with the zip archive.
 
 2. Open Blender → **Edit → Preferences → Add-ons**.
 3. Search for **"Auto Align Edge Loops"** and enable it.
@@ -50,7 +50,7 @@ Each step can be toggled independently with adjustable parameters.
 
 ### Prerequisites
 - Switch to **Edit Mode**.
-- Select **two edge loops** on the same mesh with different vertex counts (Alt+click or manual selection).
+- Select **two closed loops** or **two unbranched open chains** on the same mesh. With different counts the shorter side stays fixed. With equal counts the active vertex or edge identifies the fixed side. Reduce marks the original B side active.
 
 ### Reduce Loop A
 1. Press `N` to open the sidebar, switch to the **Edge Loop** tab.
@@ -60,6 +60,7 @@ Each step can be toggled independently with adjustable parameters.
 ### Align Edge Loops
 1. Configure parameters in the same panel.
 2. Click **Align Edge Loops**. Supports `Ctrl+Z` undo.
+3. For a fully welded seam, equalize counts with **Reduce Loop A** before enabling **Post-Process**. With unequal counts only matched vertices weld; interpolated A vertices remain separate.
 
 ---
 
@@ -73,11 +74,12 @@ Each step can be toggled independently with adjustable parameters.
 | Apply Falloff | Enable position falloff |
 | **Weight Smoothing** | |
 | Smooth Weights | Enable weight smoothing |
-| Weight Falloff | Blend factor at the seam (0–1), decays per ring outward |
+| Seam Blend | Strength on the seam; at 1, paired editable weights are averaged. Locked groups retain their weights |
+| Outer Weight Falloff | First-ring blend factor, decays outward |
 | Weight Rings | BFS ring count |
 | **Normal Smoothing** | |
 | Smooth Normals | Enable normal smoothing |
-| Normal Falloff | Blend factor at the seam |
+| Outer Normal Falloff | First-ring normal blend factor, decays outward |
 | Normal Rings | BFS ring count |
 | **Post-Process** | |
 | Post-Process | Enable post-processing |
@@ -87,17 +89,17 @@ Each step can be toggled independently with adjustable parameters.
 ## Algorithm
 
 ### Mapping (B → A)
-For each vertex in loop B, find the nearest vertex in loop A to build a one-to-one mapping.
+Assign distinct source anchors in arc-length order. Compare both traversal directions and match the endpoints of open chains.
 
 ### Displacement
 - **Mapped A vertices**: snap directly to the corresponding B vertex position.
-- **Unmapped A vertices**: linearly interpolate along the loop between the two neighboring mapped vertices.
+- **Unmapped A vertices**: interpolate by source arc length between the two neighboring mapped vertices.
 
 ### Falloff Propagation
-BFS flood-fill from A outward; each C vertex receives displacement weighted by Euclidean distance with a user-selected falloff curve.
+Use shortest edge-path distances to find the affected region, stopping at B. A KD-tree supplies source vertices in range for Euclidean falloff weighting.
 
 ### Weight / Normal Smoothing
-1. Average mapped A↔B pairs.
+1. Blend matched A↔B pairs, preserving locked vertex groups.
 2. Interpolate unmapped A vertices along the loop.
 3. BFS outward; each vertex processed once. Blend factor = base / (ring + 1).
 
@@ -105,7 +107,7 @@ BFS flood-fill from A outward; each C vertex receives displacement weighted by E
 
 ## Requirements
 
-- Blender 4.4 (tested)
+- Blender 4.4 or later
 - No third-party Python libraries
 
 ---

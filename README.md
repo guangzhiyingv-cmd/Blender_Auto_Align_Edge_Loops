@@ -1,4 +1,4 @@
-﻿# Auto Align Edge Loops
+# Auto Align Edge Loops
 
 一个 Blender 插件，用于在编辑模式下自动对齐两条循环边（Edge Loop），并附带衰减移动、权重平滑、法线平滑和后续处理功能。
 
@@ -22,10 +22,10 @@
 
 | 步骤 | 说明 |
 |------|------|
-| **Position Falloff** | BFS 向外扩散，按距离衰减移动 A 附近的顶点，形成平滑的位置过渡 |
-| **Weight Smoothing** | A↔B 映射顶点权重取平均 → 无映射顶点沿循环边插值 → BFS 向外扩散 |
+| **Position Falloff** | 从 A 沿网格向外扩散，固定 B 环，按距离衰减移动附近顶点，形成平滑的位置过渡 |
+| **Weight Smoothing** | 按 Seam Blend 混合 A↔B 未锁定组的权重 → 无映射顶点沿循环边插值 → BFS 向外扩散 |
 | **Normal Smoothing** | 同上逻辑处理法线，写入 Custom Split Normals |
-| **Post-Process** | 三角化 → Smooth Vectors |
+| **Post-Process** | 焊接已配对的 A→B 顶点，三角化并平滑接缝附近的面 |
 
 每步都可独立开启/关闭，参数可调。
 
@@ -39,7 +39,7 @@
    %APPDATA%\Blender Foundation\Blender\4.x\scripts\addons\
    ```
 
-   或直接通过 Blender 的**压缩包安装**（Edit → Preferences → Add-ons → Install…）。
+   或在 Blender 的插件首选项中选择 **Install from Disk…**（旧版为 **Install…**），打开插件 ZIP。
 
 2. 打开 Blender → **Edit → Preferences → Add-ons**。
 3. 搜索 **"Auto Align Edge Loops"**，勾选启用。
@@ -50,7 +50,7 @@
 
 ### 前置条件
 - 在 **Edit Mode** 下。
-- 选中一个网格物体上的**两条循环边**（顶点数不同的两条边，可通过 Alt+单击 或手动选择）。
+- 选中一个网格物体上的**两条循环边**，也可选择两条无分支的开放边链。点数不等时固定较短的一侧。点数相等时，最后激活的顶点或边指定固定侧；Reduce 成功后会自动指定原 B 环。
 
 ### Reduce Loop A（缩减顶点数）
 1. 按 `N` 打开侧栏，切到 **Edge Loop** 标签页。
@@ -60,6 +60,7 @@
 ### Align Edge Loops（对齐吸附）
 1. 在同一个面板中配置参数。
 2. 点 **Align Edge Loops** 按钮，支持 `Ctrl+Z` 撤销。
+3. 如果需要整圈焊接，先用 **Reduce Loop A** 使点数相等，再启用 **Post-Process**。点数不等时只有配对点会焊接，插值点仍属于 A。
 
 ---
 
@@ -73,11 +74,12 @@
 | Apply Falloff | 启用位置衰减 |
 | **Weight Smoothing** | |
 | Smooth Weights | 启用权重平滑 |
-| Weight Falloff | 接缝处 Blend 系数（0~1），向外逐圈递减 |
+| Seam Blend | 接缝混合强度，1 表示配对点的可编辑权重取平均；锁定组保留各自权重 |
+| Outer Weight Falloff | 第一圈的权重混合强度，向外逐圈递减 |
 | Weight Rings | BFS 扩散圈数 |
 | **Normal Smoothing** | |
 | Smooth Normals | 启用法线平滑 |
-| Normal Falloff | 接缝处 Blend 系数 |
+| Outer Normal Falloff | 第一圈的法线混合强度，向外逐圈递减 |
 | Normal Rings | BFS 扩散圈数 |
 | **Post-Process** | |
 | Post-Process | 启用后续处理 |
@@ -87,17 +89,17 @@
 ## 算法说明
 
 ### 映射（B → A）
-遍历循环边 B 的每个顶点，在 A 上找到最近的顶点建立一一映射。
+沿两条边环的弧长顺序分配不同的锚点，比较正反两个方向的配对误差。开放边链两端强制配对。
 
 ### 位移计算
 - **有映射的 A 顶点**：直接 snap 到对应 B 顶点的位置。
-- **无映射的 A 顶点**：沿循环边在两侧有映射顶点之间均匀插值。
+- **无映射的 A 顶点**：沿循环边在两侧有映射顶点之间按源边弧长插值。
 
 ### 衰减扩散
-从 A 顶点出发做 BFS flood-fill，对半径内的顶点按实际欧氏距离乘以衰减系数计算位移。
+从 A 按网格边上的最短路径确定影响范围，遇到 B 停止。用 KD-tree 查询半径内的源点，按欧氏距离衰减位移。
 
 ### 权重 / 法线平滑
-1. A↔B 映射顶点取平均。
+1. 混合 A↔B 配对点的权重或法线。锁定的顶点组跳过权重混合。
 2. 无映射顶点沿循环边插值。
 3. BFS 向外扩散，每个顶点只处理一次，系数 = base / (ring + 1)。
 
@@ -105,7 +107,7 @@
 
 ## 依赖
 
-- Blender 4.4（实测可运行）
+- Blender 4.4 或更高版本
 - 无第三方 Python 库依赖
 
 ---

@@ -1,15 +1,11 @@
-﻿import bpy
-import bmesh
 import math
+from bisect import bisect_left
+from heapq import heapify, heappop, heappush
+
+import bmesh
+import bpy
 from mathutils import Vector
-
-
-class Nod:
-    __slots__ = ('vertex_index', 'displacement', 'repeat_count')
-    def __init__(self, vertex_index):
-        self.vertex_index = vertex_index
-        self.displacement = Vector((0.0, 0.0, 0.0))
-        self.repeat_count = 0
+from mathutils.kdtree import KDTree
 
 
 # --- Falloff functions ---
@@ -44,474 +40,358 @@ FALLOFF_ITEMS = [
 ]
 
 
-# --- Topology helpers ---
-
-def get_connected_components(selected_verts):
-    vert_set = set(selected_verts)
-    components, visited = [], set()
-    for v in selected_verts:
-        if v in visited: continue
-        comp, stack = [], [v]
+def ordered_loops(bm):
+    """Return two non-branching chains of the same type and their closure."""
+    selected = [v for v in bm.verts if v.select]
+    # In edge mode adjacent rings can be joined by an *unselected* mesh edge.
+    edge_mode = bpy.context.tool_settings.mesh_select_mode[1]
+    neighbors = {
+        v: [e.other_vert(v) for e in v.link_edges
+            if e.other_vert(v).select and (not edge_mode or e.select)]
+        for v in selected
+    }
+    if any(len(adjacent) not in (1, 2) for adjacent in neighbors.values()):
+        raise ValueError("Select two unbranched loops or chains")
+    remaining = set(selected)
+    loops = []
+    for start in selected:
+        if start not in remaining:
+            continue
+        component = []
+        stack = [start]
         while stack:
-            c = stack.pop()
-            if c in visited: continue
-            visited.add(c); comp.append(c)
-            for e in c.link_edges:
-                o = e.other_vert(c)
-                if o in vert_set and o not in visited: stack.append(o)
-        components.append(comp)
-    return components
-
-def find_nearest_vertex(src, targets):
-    best_d, best = float("inf"), None
-    sc = src.co
-    for t in targets:
-        d = (sc - t.co).length_squared
-        if d < best_d: best_d, best = d, t
-    return best
-
-def is_closed_loop(verts):
-    vs = set(verts)
-    for v in verts:
-        if sum(1 for e in v.link_edges if e.other_vert(v) in vs) != 2: return False
-    return True
-
-def order_loop(verts):
-    if not verts: return []
-    vs, out, vis = set(verts), [verts[0]], {verts[0]}
-    while len(out) < len(verts):
-        last = out[-1]; found = False
-        for e in last.link_edges:
-            o = e.other_vert(last)
-            if o in vs and o not in vis: vis.add(o); out.append(o); found = True; break
-        if not found:
-            for v in verts:
-                if v not in vis: vis.add(v); out.append(v); found = True; break
-            if not found: break
-    return out
-
-def order_open_loop(verts):
-    if not verts: return []
-    vs = set(verts)
-    start = verts[0]
-    for v in verts:
-        if sum(1 for e in v.link_edges if e.other_vert(v) in vs) == 1: start = v; break
-    out, vis = [start], {start}
-    while len(out) < len(verts):
-        last = out[-1]; found = False
-        for e in last.link_edges:
-            o = e.other_vert(last)
-            if o in vs and o not in vis: vis.add(o); out.append(o); found = True; break
-        if not found: break
-    return out
+            v = stack.pop()
+            if v in remaining:
+                remaining.remove(v)
+                component.append(v)
+                stack.extend(neighbors[v])
+        endpoints = [v for v in component if len(neighbors[v]) == 1]
+        vertex = endpoints[0] if endpoints else start
+        path = []
+        previous = None
+        while vertex is not None:
+            path.append(vertex)
+            following = next((v for v in neighbors[vertex] if v != previous), None)
+            if following == path[0]:
+                break
+            previous, vertex = vertex, following
+        loops.append((path, not endpoints))
+    if len(loops) != 2 or loops[0][1] != loops[1][1]:
+        raise ValueError("Select two closed loops or two open chains on one mesh")
+    (source, closed), (target, _) = loops
+    if len(source) == len(target):
+        active = bm.select_history.active
+        if isinstance(active, bmesh.types.BMEdge):
+            active = active.verts[0] if active.select else None
+        if active in source:
+            source, target = target, source
+        elif active not in target:
+            raise ValueError("Equal counts: make a vertex or edge on the fixed loop active")
+    elif len(source) < len(target):
+        source, target = target, source
+    return source, target, closed
 
 
-# --- Reduce loop A (standalone) ---
-
-def reduce_loop_a(bm, loop_a_verts, mapping):
-    """Dissolve unmapped vertices from loop A, reconnect edges/faces.
-
-    mapping: dict A_index -> B_BMVert  (one-to-one mapping from B to A)
-    Returns (new_loop_a: list of BMVert, success: bool, msg: str).
-    """
-    mapped_set = set(mapping.keys())
-    unmapped = [v for v in loop_a_verts if v.index not in mapped_set]
-    if not unmapped:
-        return loop_a_verts, False, "All vertices already mapped (nothing to reduce)"
-
-    kept = [v for v in loop_a_verts if v.index in mapped_set]
-
-    bmesh.ops.dissolve_verts(bm, verts=unmapped)
-    bm.verts.ensure_lookup_table()
-
-    new_loop = [v for v in kept if v.is_valid]
-    if len(new_loop) < 3:
-        return loop_a_verts, False, "Too few vertices remain after reduction"
-
-    msg = f"Reduced A: {len(loop_a_verts)} -> {len(new_loop)} (matched B)"
-    return new_loop, True, msg
+def arc_lengths(loop, closed):
+    lengths = [0.0]
+    for a, b in zip(loop, loop[1:]):
+        lengths.append(lengths[-1] + (b.co - a.co).length)
+    total = lengths[-1] + ((loop[-1].co - loop[0].co).length if closed else 0.0)
+    if total == 0:
+        raise ValueError("A selected loop has zero length")
+    return lengths, total
 
 
-# --- Weight smoothing ---
+def pair_loops(source, target, closed):
+    """Try both traversal directions. Reserve one distinct source per target."""
+    target_lengths, target_total = arc_lengths(target, closed)
+    if closed:
+        first = min(range(len(source)), key=lambda i: (source[i].co - target[0].co).length_squared)
+        forward = source[first:] + source[:first]
+        reverse = forward[:1] + forward[:0:-1]
+    else:
+        forward, reverse = source, source[::-1]
 
-def smooth_weights_along_seam(bm, loop_a, loop_b, ordered_a, anchors, mapping, n_a, factor=0.5, rings=10):
+    best_cost = math.inf
+    for path in (forward, reverse):
+        lengths, total = arc_lengths(path, closed)
+        anchors = [0]
+        for j in range(1, len(target)):
+            low = anchors[-1] + 1
+            high = len(path) - (len(target) - j)
+            position = target_lengths[j] * total / target_total
+            right = min(bisect_left(lengths, position, low, high + 1), high)
+            if right > low and position - lengths[right - 1] < lengths[right] - position:
+                right -= 1
+            anchors.append(right)
+        if not closed:
+            anchors[-1] = len(path) - 1
+        cost = sum((path[i].co - v.co).length_squared for i, v in zip(anchors, target))
+        if cost < best_cost:
+            best_cost = cost
+            best = path, anchors, lengths, total
+
+    path, anchors, lengths, total = best
+    pairs = {path[i]: v for i, v in zip(anchors, target)}
+    gaps = []
+    for j in range(len(target) if closed else len(target) - 1):
+        start = anchors[j]
+        end = anchors[j + 1] if j + 1 < len(target) else len(path)
+        finish_length = lengths[end] if end < len(path) else total
+        span = finish_length - lengths[start]
+        for i in range(start + 1, end):
+            t = (lengths[i] - lengths[start]) / span if span else (i - start) / (end - start)
+            gaps.append((path[i], target[j], target[(j + 1) % len(target)], t))
+    return pairs, gaps
+
+
+def neighbor_rings(seam, count):
+    previous = set(seam)
+    visited = set(previous)
+    for ring in range(1, count + 1):
+        following = {e.other_vert(v) for v in previous for e in v.link_edges} - visited
+        if not following:
+            break
+        yield ring, previous, following
+        visited.update(following)
+        previous = following
+
+
+def falloff_offsets(source, target, offsets, radius, curve):
+    if radius <= 0:
+        return {}
+    distances = {v: 0.0 for v in source}
+    fixed = set(target)
+    queue = [(0.0, v.index, v) for v in source]
+    heapify(queue)
+    while queue:
+        distance, _, v = heappop(queue)
+        if distance != distances[v]:
+            continue
+        for edge in v.link_edges:
+            neighbor = edge.other_vert(v)
+            if neighbor in fixed:
+                continue
+            distance_next = distance + edge.calc_length()
+            if distance_next < distances.get(neighbor, radius):
+                distances[neighbor] = distance_next
+                heappush(queue, (distance_next, neighbor.index, neighbor))
+    moving = [v for v in source if offsets[v].length_squared > 0]
+    if not moving:
+        return {}
+    tree = KDTree(len(moving))
+    for i, v in enumerate(moving):
+        tree.insert(v.co, i)
+    tree.balance()
+    result = {}
+    for v in distances.keys() - offsets.keys():
+        displacement = Vector((0, 0, 0))
+        count = 0
+        for _, index, distance in tree.find_range(v.co, radius):
+            weight = curve(distance / radius)
+            if weight > 0.0001:
+                displacement += offsets[moving[index]] * weight
+                count += 1
+        if count:
+            result[v] = displacement / count
+    return result
+
+
+def blend_weights(left, right, factor):
+    return {g: left.get(g, 0) * (1 - factor) + right.get(g, 0) * factor
+            for g in left.keys() | right.keys()}
+
+
+def smooth_weights(bm, obj, pairs, gaps, rings, falloff, strength):
     deform = bm.verts.layers.deform.active
-    if deform is None: return False, "No vertex groups found"
-    va_idx = {v.index: v for v in loop_a}
+    if deform is None:
+        return "weights skipped (no vertex weights)"
+    locked = {g.index for g in obj.vertex_groups if g.lock_weight}
 
-    for a_idx, bv in mapping.items():
-        av = va_idx[a_idx]
-        wa = {g: av[deform][g] for g in av[deform].keys()}
-        wb = {g: bv[deform][g] for g in bv[deform].keys()}
-        ag = set(wa.keys())|set(wb.keys())
-        avg = {g: (wa.get(g,0.0)+wb.get(g,0.0))*0.5 for g in ag}
-        for v in (av, bv):
-            dv = v[deform]
-            for g in list(dv.keys()): del dv[g]
-            for g, w in avg.items():
-                if w > 0.001: dv[g] = w
+    def read(v):
+        return {g: w for g, w in v[deform].items() if g not in locked}
 
-    closed = is_closed_loop(loop_a)
-    segs = len(anchors) if not closed else len(anchors)
-    for j in range(segs):
-        sp, sb = anchors[j]
-        ep, eb = anchors[(j+1)%len(anchors)]
-        if closed: gap = (ep-sp-1) if ep>sp else (n_a-sp-1)+ep
+    def write(v, weights):
+        for group, weight in weights.items():
+            if weight > 0:
+                v[deform][group] = weight
+            elif group in v[deform]:
+                del v[deform][group]
+
+    for a, b in pairs.items():
+        left, right = read(a), read(b)
+        write(a, blend_weights(left, right, strength * 0.5))
+        write(b, blend_weights(right, left, strength * 0.5))
+    for v, left, right, t in gaps:
+        write(v, blend_weights(read(v), blend_weights(read(left), read(right), t), strength))
+    seam = set(pairs) | set(pairs.values()) | {v for v, *_ in gaps}
+    for ring, previous, following in neighbor_rings(seam, rings):
+        for v in following:
+            parents = [e.other_vert(v) for e in v.link_edges if e.other_vert(v) in previous]
+            average = {}
+            for parent in parents:
+                for group, weight in read(parent).items():
+                    average[group] = average.get(group, 0) + weight / len(parents)
+            write(v, blend_weights(read(v), average, falloff / ring))
+    return "weights"
+
+
+def seam_normals(pairs, gaps, rings, factor):
+    normals = {}
+    for a, b in pairs.items():
+        normal = (a.normal + b.normal).normalized()
+        normals[a] = normals[b] = normal
+    for v, left, right, t in gaps:
+        normals[v] = normals[left].lerp(normals[right], t).normalized()
+    for ring, previous, following in neighbor_rings(normals, rings):
+        for v in following:
+            parents = [e.other_vert(v) for e in v.link_edges if e.other_vert(v) in previous]
+            average = sum((normals[p] for p in parents), Vector((0, 0, 0))) / len(parents)
+            normals[v] = v.normal.lerp(average, factor / ring).normalized()
+    return normals
+
+
+def write_normals(mesh, normals):
+    # Mesh custom normals must be written after the edit BMesh has been flushed.
+    bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        if hasattr(mesh, "use_auto_smooth"):
+            mesh.use_auto_smooth = True
+        if mesh.has_custom_normals:
+            if hasattr(mesh, "corner_normals"):
+                values = [n.vector.copy() for n in mesh.corner_normals]
+            else:
+                mesh.calc_normals_split()
+                values = [loop.normal.copy() for loop in mesh.loops]
         else:
-            if ep <= sp: continue
-            gap = ep-sp-1
-        if gap <= 0: continue
-        ws = {g: sb[deform][g] for g in sb[deform].keys()}
-        we = {g: eb[deform][g] for g in eb[deform].keys()}
-        ag = set(ws.keys())|set(we.keys())
-        for k in range(1, gap+1):
-            idx = (sp+k)%n_a; av = ordered_a[idx]; t = k/(gap+1)
-            interp = {g: ws.get(g,0.0)*(1-t)+we.get(g,0.0)*t for g in ag}
-            dv = av[deform]
-            for g in list(dv.keys()): del dv[g]
-            for g, w in interp.items():
-                if w > 0.001: dv[g] = w
-
-    seam = set(v.index for v in loop_a)|set(v.index for v in loop_b)
-    visited, frontier = set(seam), list(seam)
-    ring = 0
-    while frontier and ring < rings:
-        nf = []; f = factor/(ring+1)
-        for vidx in frontier:
-            v = bm.verts[vidx]
-            for e in v.link_edges:
-                o = e.other_vert(v)
-                if o.index in visited: continue
-                visited.add(o.index); nf.append(o.index)
-                orig = {g: o[deform][g] for g in o[deform].keys()}
-                gs, nc = {}, 0
-                for ne in o.link_edges:
-                    nv = ne.other_vert(o)
-                    if nv.index in visited:
-                        nc += 1
-                        for g in nv[deform].keys(): gs[g] = gs.get(g,0.0)+nv[deform][g]
-                if nc == 0: continue
-                ag = set(orig.keys())|set(gs.keys())
-                bl = {g: orig.get(g,0.0)*(1-f)+(gs.get(g,0.0)/nc)*f for g in ag}
-                dv = o[deform]
-                for g in list(dv.keys()): del dv[g]
-                for g, w in bl.items():
-                    if w > 0.001: dv[g] = w
-        frontier = nf; ring += 1
-    cnt = len(visited)-len(seam)
-    return True, f"Weights: seam+{cnt} ({ring} rings)"
+            values = [(0.0, 0.0, 0.0)] * len(mesh.loops)
+        for loop in mesh.loops:
+            if loop.vertex_index in normals:
+                values[loop.index] = normals[loop.vertex_index]
+        mesh.normals_split_custom_set(values)
+        mesh.update()
+    finally:
+        bpy.ops.object.mode_set(mode='EDIT')
 
 
-# --- Normal smoothing ---
-
-def smooth_normals_along_seam(bm, mesh, loop_a, loop_b, ordered_a, anchors, mapping, n_a, factor=0.5, rings=10):
-    target = {}
-    va_idx = {v.index: v for v in loop_a}
-
-    def _n(v):
-        n = Vector(v.normal)
-        if n.length_squared: n.normalize()
-        return n
-
-    for a_idx, bv in mapping.items():
-        av = va_idx[a_idx]
-        r = _n(av)+_n(bv)
-        if r.length_squared: r.normalize()
-        target[av.index] = r; target[bv.index] = r
-
-    closed = is_closed_loop(loop_a)
-    segs = len(anchors) if not closed else len(anchors)
-    for j in range(segs):
-        sp, sb = anchors[j]
-        ep, eb = anchors[(j+1)%len(anchors)]
-        if closed: gap = (ep-sp-1) if ep>sp else (n_a-sp-1)+ep
-        else:
-            if ep <= sp: continue
-            gap = ep-sp-1
-        if gap <= 0: continue
-        ns, ne = _n(sb), _n(eb)
-        for k in range(1, gap+1):
-            idx = (sp+k)%n_a; av = ordered_a[idx]; t = k/(gap+1)
-            r = ns.lerp(ne, t)
-            if r.length_squared: r.normalize()
-            target[av.index] = r
-
-    seam = set(v.index for v in loop_a)|set(v.index for v in loop_b)
-    visited, frontier = set(seam), list(seam)
-    ring = 0
-    while frontier and ring < rings:
-        nf = []; f = factor/(ring+1)
-        for vidx in frontier:
-            v = bm.verts[vidx]
-            for e in v.link_edges:
-                o = e.other_vert(v)
-                if o.index in visited: continue
-                visited.add(o.index); nf.append(o.index)
-                cur = _n(o); ns = None; nc = 0
-                for ne in o.link_edges:
-                    nv = ne.other_vert(o)
-                    if nv.index in visited:
-                        nc += 1; nd = target.get(nv.index, _n(nv))
-                        ns = nd if ns is None else ns+nd
-                if nc == 0: continue
-                avg = ns/nc; r = cur.lerp(avg, f)
-                if r.length_squared: r.normalize()
-                target[o.index] = r
-        frontier = nf; ring += 1
-
-    normals = []
-    for loop in mesh.loops:
-        vidx = loop.vertex_index
-        if vidx in target: normals.append(target[vidx])
-        else: normals.append(Vector(mesh.vertices[vidx].normal))
-    mesh.normals_split_custom_set(normals)
-
-    cnt = len(visited)-len(seam)
-    return True, f"Normals: seam+{cnt} ({ring} rings)"
+def postprocess(bm, pairs, gaps, merge_dist):
+    weld = {a: b for a, b in pairs.items() if (a.co - b.co).length <= merge_dist}
+    seam = set(pairs.values()) | (set(pairs) - weld.keys()) | {v for v, *_ in gaps}
+    bmesh.ops.weld_verts(bm, targetmap=weld)
+    local = set(seam)
+    for _, _, following in neighbor_rings(seam, 2):
+        local.update(following)
+    faces = {f for v in local for f in v.link_faces}
+    for f in faces:
+        f.smooth = True
+    bmesh.ops.triangulate(bm, faces=[f for f in faces if len(f.verts) > 3])
+    bm.normal_update()
+    return local, len(weld)
 
 
-# --- Main alignment ---
-
-
-
-def _postprocess(bm, mesh, loop_a_verts, loop_b_verts, merge_dist=0.001):
-    """Post-process: merge A<-B coincident pairs, then tri+sm on 2-ring area."""
-    # Merge only A and B vertices (they coincide after alignment)
-    ms = set()
-    for v in loop_a_verts:
-        if v.is_valid: ms.add(v.index)
-    for v in loop_b_verts:
-        if v.is_valid: ms.add(v.index)
-    mv = [bm.verts[i] for i in ms]
-    if mv:
-        bmesh.ops.remove_doubles(bm, verts=mv, dist=merge_dist)
-        bm.verts.ensure_lookup_table()
-        bm.edges.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-    # Expand to AUB+2 rings for tri and smooth vectors
-    af = set()
-    for v in loop_a_verts:
-        if v.is_valid: af.add(v.index)
-    for v in loop_b_verts:
-        if v.is_valid: af.add(v.index)
-    fr = list(af)
-    for _ in range(2):
-        nf = []
-        for vidx in fr:
-            v = bm.verts[vidx]
-            for e in v.link_edges:
-                o = e.other_vert(v)
-                if o.index not in af:
-                    af.add(o.index); nf.append(o.index)
-        fr = nf
-    av = [bm.verts[i] for i in af if i < len(bm.verts)]
-    if not av:
-        return False, 'No vertices for tri/smoothen'
-    af2 = {f for v in av for f in v.link_faces}
-    if af2:
-        bmesh.ops.triangulate(bm, faces=list(af2))
-        bm.faces.ensure_lookup_table()
-        for f in af2:
-            f.smooth = True
-    bmesh.update_edit_mesh(mesh)
-    keep = set(v.index for v in av if v.is_valid)
-    sn = {}
-    for vidx in keep:
-        v = bm.verts[vidx]
-        na = Vector((0, 0, 0))
-        for f in v.link_faces:
-            na += f.normal
-        if na.length_squared > 0:
-            na.normalize()
-        sn[vidx] = na
-    normals = []
-    for loop in mesh.loops:
-        vidx = loop.vertex_index
-        if vidx in sn:
-            normals.append(sn[vidx])
-        else:
-            normals.append(Vector(mesh.vertices[vidx].normal))
-    mesh.normals_split_custom_set(normals)
-    return True, f'Post: merged+tri+sm ({len(keep)} verts, {len(af2)} faces)'
-
-def align_edge_loops(context,
-                     falloff_type='SMOOTH',
-                     falloff_radius_factor=10.0,
-                     apply_falloff=True,
-                     smooth_weights_enabled=False,
-                     weight_smooth_factor=0.5,
-                     weight_smooth_rings=10,
-                     smooth_normals_enabled=False,
-                     normal_smooth_factor=0.5,
-                     normal_smooth_rings=10,
-                     postprocess_enabled=False,
-                     merge_dist=0.001):
+def align_edge_loops(context, falloff_type='SMOOTH', falloff_radius_factor=10.0,
+                     apply_falloff=True, smooth_weights_enabled=False,
+                     weight_smooth_factor=0.5, weight_smooth_rings=10,
+                     smooth_normals_enabled=False, normal_smooth_factor=0.5,
+                     normal_smooth_rings=10, postprocess_enabled=False,
+                     merge_dist=0.001, weight_seam_strength=1.0):
     obj = context.edit_object
     if not obj or obj.type != 'MESH':
         return False, "Select a mesh in Edit Mode"
-
     mesh = obj.data
     bm = bmesh.from_edit_mesh(mesh)
-
-    sel = [v for v in bm.verts if v.select]
-    if len(sel) < 3:
-        return False, "Select at least 3 vertices (two edge loops)"
-
-    comps = get_connected_components(sel)
-    if len(comps) != 2:
-        return False, f"Found {len(comps)} components, need 2"
-
-    loop_a, loop_b = (comps[0], comps[1]) if len(comps[0]) >= len(comps[1]) else (comps[1], comps[0])
-    print(f"[Align] A:{len(loop_a)} B:{len(loop_b)}")
-
-    nod_a = {v.index: Nod(v.index) for v in loop_a}
-    va_idx = {v.index: v for v in loop_a}
-
-    # Map B -> A
-    mapping = {}
-    for bv in loop_b:
-        na = find_nearest_vertex(bv, loop_a)
-        mapping[na.index] = bv
-
-    # Calculate A displacements
-    ordered_a = order_loop(loop_a) if is_closed_loop(loop_a) else order_open_loop(loop_a)
-    n_a = len(ordered_a)
-
-    anchors = [(i, mapping[v.index]) for i, v in enumerate(ordered_a) if v.index in mapping]
-    if len(anchors) < 2:
-        return False, "Need at least 2 mapped vertices"
-
-    closed = is_closed_loop(loop_a)
-    segs = len(anchors) if not closed else len(anchors)
-    for j in range(segs):
-        sp, sb = anchors[j]
-        ep, eb = anchors[(j+1)%len(anchors)]
-        if closed:
-            gap = (ep-sp-1) if ep>sp else (n_a-sp-1)+ep
-        else:
-            if ep <= sp: continue
-            gap = ep-sp-1
-        if gap <= 0: continue
-        st, et = sb.co, eb.co
-        for k in range(1, gap+1):
-            idx = (sp+k)%n_a; av = ordered_a[idx]; t = k/(gap+1)
-            nod_a[av.index].displacement = st.lerp(et, t) - av.co
-
-    for ai, bv in mapping.items():
-        if ai in va_idx:
-            nod_a[ai].displacement = bv.co - va_idx[ai].co
-
-    # Falloff C
-    c_verts = {}
+    bm.verts.index_update()
+    try:
+        source, target, closed = ordered_loops(bm)
+        pairs, gaps = pair_loops(source, target, closed)
+    except ValueError as exc:
+        return False, str(exc)
+    destinations = {a: b.co.copy() for a, b in pairs.items()}
+    destinations.update({v: left.co.lerp(right.co, t) for v, left, right, t in gaps})
+    parts = [f"Aligned {len(source)} to fixed {len(target)}"]
     if apply_falloff:
-        tl = 0.0; ec = 0
-        for av in loop_a:
-            for e in av.link_edges:
-                o = e.other_vert(av)
-                if o.index in va_idx: tl += (av.co-o.co).length; ec += 1
-        ael = tl/ec if ec else 0.1
-        radius = ael * falloff_radius_factor
-        ff = FALLOFF_FUNCTIONS.get(falloff_type, falloff_smooth)
+        offsets = {v: dest - v.co for v, dest in destinations.items()}
+        _, length = arc_lengths(source, closed)
+        radius = length * falloff_radius_factor / (len(source) if closed else len(source) - 1)
+        local = falloff_offsets(source, target, offsets, radius, FALLOFF_FUNCTIONS[falloff_type])
+        for v, offset in local.items():
+            v.co += offset
+        parts.append(f"{len(local)} falloff")
+    for v, destination in destinations.items():
+        v.co = destination
 
-        a_set = set(v.index for v in loop_a)
-        fr = [(v.index, 0.0) for v in loop_a]
-        vis = set(a_set)
-        while fr:
-            nf = []
-            for vidx, acc in fr:
-                v = bm.verts[vidx]
-                for e in v.link_edges:
-                    o = e.other_vert(v)
-                    if o.index in vis: continue
-                    vis.add(o.index)
-                    nd = acc + (v.co-o.co).length
-                    if o.index not in a_set and nd < radius:
-                        c_verts[o.index] = Nod(o.index)
-                        nf.append((o.index, nd))
-            fr = nf
-        if not c_verts:
-            return False, "No falloff verts (increase Radius Factor)"
-
-        for av in loop_a:
-            an = nod_a[av.index]
-            if an.displacement.length < 0.0001: continue
-            for ci, cn in c_verts.items():
-                d = (av.co - bm.verts[ci].co).length
-                if d >= radius: continue
-                f = ff(d/radius)
-                if f > 0.0001:
-                    cn.displacement += an.displacement * f
-                    cn.repeat_count += 1
-
-    # Apply displacements
-    for v in bm.verts: v.select = False
-    for e in bm.edges: e.select = False
-    for f in bm.faces: f.select = False
-
-    for n in nod_a.values():
-        bm.verts[n.vertex_index].co += n.displacement
-    if apply_falloff:
-        for n in c_verts.values():
-            if n.repeat_count:
-                bm.verts[n.vertex_index].co += n.displacement / n.repeat_count
-
-    # Weight smoothing
     if smooth_weights_enabled:
-        ok, msg = smooth_weights_along_seam(
-            bm, loop_a, loop_b, ordered_a, anchors, mapping, n_a,
-            weight_smooth_factor, weight_smooth_rings)
-        print(f"[Weight] {'OK' if ok else 'SKIP'} {msg}")
-
-    bmesh.update_edit_mesh(mesh)
-
-    # Normal smoothing
+        parts.append(smooth_weights(bm, obj, pairs, gaps, weight_smooth_rings,
+                                    weight_smooth_factor, weight_seam_strength))
+    bm.normal_update()
+    normals = {}
     if smooth_normals_enabled:
-        ok, msg = smooth_normals_along_seam(
-            bm, mesh, loop_a, loop_b, ordered_a, anchors, mapping, n_a,
-            normal_smooth_factor, normal_smooth_rings)
-        print(f"[Normal] {'OK' if ok else 'SKIP'} {msg}")
-
-    parts = [f"Aligned {len(loop_a)} -> {len(loop_b)}"]
-    if apply_falloff: parts.append(f"{len(c_verts)} falloff")
-    if smooth_weights_enabled: parts.append("weights")
-    if smooth_normals_enabled: parts.append("normals")
-    if postprocess_enabled: parts.append("post")
+        normals = seam_normals(pairs, gaps, normal_smooth_rings, normal_smooth_factor)
+        parts.append("normals")
+    if postprocess_enabled:
+        local, welded = postprocess(bm, pairs, gaps, merge_dist)
+        for v in local:
+            normals.setdefault(v, v.normal.copy())
+        parts.append(f"{welded} pairs welded, local faces triangulated")
+    bm.verts.index_update()
+    indexed = {v.index: n for v, n in normals.items() if v.is_valid}
+    for elements in (bm.faces, bm.edges, bm.verts):
+        for element in elements:
+            if element.select:
+                element.select_set(False)
+    bm.select_history.clear()
+    bmesh.update_edit_mesh(mesh, destructive=postprocess_enabled)
+    if indexed:
+        write_normals(mesh, indexed)
     return True, ", ".join(parts)
 
 
-# --- Standalone Reduce Loop A ---
-
 def reduce_loops_cmd(context):
-    """Standalone command to reduce the longer edge loop to match the shorter one.
-    No displacement, no falloff, no smoothing — only topology reduction."""
     obj = context.edit_object
     if not obj or obj.type != 'MESH':
         return False, "Select a mesh in Edit Mode"
-
-    mesh = obj.data
-    bm = bmesh.from_edit_mesh(mesh)
-
-    sel = [v for v in bm.verts if v.select]
-    if len(sel) < 3:
-        return False, "Select at least 3 vertices (two edge loops)"
-
-    comps = get_connected_components(sel)
-    if len(comps) != 2:
-        return False, f"Found {len(comps)} components, need 2"
-
-    loop_a, loop_b = (comps[0], comps[1]) if len(comps[0]) >= len(comps[1]) else (comps[1], comps[0])
-
-    mapping = {}
-    for bv in loop_b:
-        na = find_nearest_vertex(bv, loop_a)
-        mapping[na.index] = bv
-
-    new_loop, ok, msg = reduce_loop_a(bm, loop_a, mapping)
-
-    if ok:
-        bmesh.update_edit_mesh(mesh)
-
-    return True, msg
+    bm = bmesh.from_edit_mesh(obj.data)
+    try:
+        source, target, closed = ordered_loops(bm)
+        if len(source) == len(target):
+            return False, "Loops already have equal counts"
+        pairs, _ = pair_loops(source, target, closed)
+    except ValueError as exc:
+        return False, str(exc)
+    remove = [v for v in source if v not in pairs]
+    bm.verts.index_update()
+    # Dissolve can also change adjacent topology. Check the actual operation
+    # on a disposable copy before touching the user's edit mesh.
+    trial = bm.copy()
+    try:
+        trial.verts.ensure_lookup_table()
+        kept = [trial.verts[v.index] for v in source if v in pairs]
+        fixed = [trial.verts[v.index] for v in target]
+        bmesh.ops.dissolve_verts(trial, verts=[trial.verts[v.index] for v in remove])
+        if len(trial.verts) != len(bm.verts) - len(remove):
+            return False, "Dissolve would remove vertices outside the reduction"
+        for chain in (kept, fixed):
+            if not all(v.is_valid for v in chain):
+                return False, "Dissolve would remove a required seam vertex"
+            ends = chain[1:] + (chain[:1] if closed else [])
+            if any(trial.edges.get((a, b)) is None for a, b in zip(chain, ends)):
+                return False, "Dissolve would break a seam edge"
+    finally:
+        trial.free()
+    bmesh.ops.dissolve_verts(bm, verts=remove)
+    # Carry the fixed side across the Reduce -> Align workflow, including edge mode.
+    for original in (source, target):
+        chain = [v for v in original if v.is_valid]
+        for v in chain:
+            v.select_set(True)
+        for left, right in zip(chain, chain[1:] + (chain[:1] if closed else [])):
+            bm.edges.get((left, right)).select_set(True)
+    active = bm.edges.get((target[0], target[1])) if context.tool_settings.mesh_select_mode[1] else target[0]
+    if active in bm.select_history:
+        bm.select_history.remove(active)
+    bm.select_history.add(active)
+    bmesh.update_edit_mesh(obj.data)
+    return True, f"Reduced {len(source)} to {len(target)}; target loop is active"
 
 
 def register(): pass

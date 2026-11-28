@@ -1,4 +1,4 @@
-﻿import bpy
+import bpy
 from .core import FALLOFF_ITEMS
 
 
@@ -19,8 +19,12 @@ class AutoAlignLoopsProps(bpy.types.PropertyGroup):
     smooth_weights_enabled: bpy.props.BoolProperty(
         name="Smooth Weights", default=False,
     )
+    weight_seam_strength: bpy.props.FloatProperty(
+        name="Seam Blend", default=1.0, min=0.0, max=1.0,
+        description="Blend unlocked seam weights toward the pair average",
+    )
     weight_smooth_factor: bpy.props.FloatProperty(
-        name="Weight Falloff", default=0.5, min=0.01, max=1.0,
+        name="Outer Weight Falloff", default=0.5, min=0.0, max=1.0,
         step=0.1, precision=2,
     )
     weight_smooth_rings: bpy.props.IntProperty(
@@ -32,7 +36,7 @@ class AutoAlignLoopsProps(bpy.types.PropertyGroup):
         name="Smooth Normals", default=False,
     )
     normal_smooth_factor: bpy.props.FloatProperty(
-        name="Normal Falloff", default=0.5, min=0.01, max=1.0,
+        name="Outer Normal Falloff", default=0.5, min=0.0, max=1.0,
         step=0.1, precision=2,
     )
     normal_smooth_rings: bpy.props.IntProperty(
@@ -42,12 +46,12 @@ class AutoAlignLoopsProps(bpy.types.PropertyGroup):
     # Post-processing
     postprocess_enabled: bpy.props.BoolProperty(
         name="Post-Process", default=False,
-        description="Merge by distance, triangulate, smooth vectors on A?B+2 rings",
+        description="Weld matched pairs and triangulate and smooth the two-ring seam area",
     )
     merge_dist: bpy.props.FloatProperty(
         name="Merge Dist", default=0.001, min=0.00001, max=1.0,
         step=0.001, precision=5,
-        description="Distance threshold for remove-doubles after alignment",
+        description="Maximum separation for welding a matched pair",
     )
 
 
@@ -93,6 +97,7 @@ class MESH_OT_auto_align_loops(bpy.types.Operator):
             falloff_radius_factor=p.falloff_radius_factor,
             apply_falloff=p.apply_falloff,
             smooth_weights_enabled=p.smooth_weights_enabled,
+            weight_seam_strength=p.weight_seam_strength,
             weight_smooth_factor=p.weight_smooth_factor,
             weight_smooth_rings=p.weight_smooth_rings,
             smooth_normals_enabled=p.smooth_normals_enabled,
@@ -124,6 +129,7 @@ class MESH_PT_auto_align_loops(bpy.types.Panel):
         layout = self.layout
         p = context.scene.auto_align_loops_props
 
+        layout.label(text="Fixed: shorter loop; equal: active side")
         # Standalone reduce
         layout.operator("mesh.reduce_loop_a", text="Reduce Loop A", icon='REMOVE')
 
@@ -143,6 +149,7 @@ class MESH_PT_auto_align_loops(bpy.types.Panel):
         box.prop(p, "smooth_weights_enabled", toggle=True)
         if p.smooth_weights_enabled:
             col = box.column(align=True)
+            col.prop(p, "weight_seam_strength", slider=True)
             col.prop(p, "weight_smooth_factor", slider=True)
             col.prop(p, "weight_smooth_rings")
 
