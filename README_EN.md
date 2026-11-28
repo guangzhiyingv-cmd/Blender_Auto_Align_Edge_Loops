@@ -15,7 +15,7 @@ Originally created to solve the neck-seam problem in character head-swapping wor
 ### Reduce Loop A (Standalone)
 Select two edge loops, dissolve extra vertices from the longer loop (A) to match the vertex count of the shorter one (B), and reconnect edges/faces automatically.
 
-> ⚠️ Dissolving vertices may cause UV errors — manual fix required in the current version.
+Reduction checks all UV maps and retains vertices needed for UV cuts, pinned UVs, and marked seam endpoints or junctions. If the target count cannot accommodate these vertices, or a trial dissolve would change surviving corner UV coordinates or pins, the operation cancels with a reason. Check local texture stretch where the face shapes changed.
 
 ### Align Edge Loops (Main Pipeline)
 Snap edge loop A onto edge loop B. Four optional steps run in sequence:

@@ -372,6 +372,75 @@ def align_edge_loops(context, falloff_type='SMOOTH', falloff_radius_factor=10.0,
     return True, ", ".join(parts)
 
 
+def split_uv_layers(edge, layers):
+    """Compare both ends of a shared edge in every UV map."""
+    sides = list(edge.link_loops)
+    if len(sides) < 2:
+        return
+    first = edge.verts[0]
+    for layer in layers:
+        reference = None
+        for loop in sides:
+            a, b = loop, loop.link_loop_next
+            if a.vert != first:
+                a, b = b, a
+            coords = tuple(a[layer].uv), tuple(b[layer].uv)
+            if reference is not None and coords != reference:
+                yield layer.name
+                break
+            reference = coords
+
+
+def reduction_anchors(bm, source, pairs, closed):
+    """Keep UV cuts, pins and seam junctions while meeting the target count."""
+    layers = list(bm.loops.layers.uv.values())
+    next_verts = source[1:] + (source[:1] if closed else [])
+    edges = [bm.edges.get((a, b)) for a, b in zip(source, next_verts)]
+    ring_edges = set(edges)
+    cuts = [set(split_uv_layers(edge, layers)) for edge in edges]
+    required = set()
+    for i, v in enumerate(source):
+        if not closed and i in (0, len(source) - 1):
+            required.add(i)
+        elif edges[i - 1].seam != edges[i].seam or cuts[i - 1] != cuts[i]:
+            required.add(i)
+        elif any(e.seam or any(split_uv_layers(e, layers)) for e in v.link_edges if e not in ring_edges):
+            required.add(i)
+        elif any(loop[layer].pin_uv for loop in v.link_loops for layer in layers):
+            required.add(i)
+    if len(required) > len(pairs):
+        raise ValueError(f"UV cuts, seam marks, pins and endpoints require {len(required)} "
+                         f"vertices; target has {len(pairs)}")
+
+    kept = {i for i, v in enumerate(source) if v in pairs}
+    missing = sorted(required - kept)
+    if missing:
+        positions, length = arc_lengths(source, closed)
+        movable = sorted(kept - required)
+        for i in missing:
+            at = bisect_left(movable, i)
+            candidates = [j for j in (at - 1, at) if 0 <= j < len(movable)]
+            if closed:
+                candidates.extend((0, len(movable) - 1))
+
+            def distance(j):
+                span = abs(positions[movable[j]] - positions[i])
+                return min(span, length - span) if closed else span
+
+            kept.remove(movable.pop(min(candidates, key=distance)))
+            kept.add(i)
+
+    ordered = sorted(kept)
+    marked = [(source[i], source[j]) for i, j in
+              zip(ordered, ordered[1:] + (ordered[:1] if closed else [])) if edges[i].seam]
+    return [v for i, v in enumerate(source) if i not in kept], marked
+
+
+def corner_uvs(vertex, layers):
+    return tuple({(tuple(loop[layer].uv), loop[layer].pin_uv) for loop in vertex.link_loops}
+                 for layer in layers)
+
+
 def reduce_loops_cmd(context):
     obj = context.edit_object
     if not obj or obj.type != 'MESH':
@@ -382,18 +451,27 @@ def reduce_loops_cmd(context):
         if len(source) == len(target):
             return False, "Loops already have equal counts"
         pairs, _ = pair_loops(source, target, closed)
+        remove, marked = reduction_anchors(bm, source, pairs, closed)
     except ValueError as exc:
         return False, str(exc)
-    remove = [v for v in source if v not in pairs]
     bm.verts.index_update()
     # Dissolve can also change adjacent topology. Check the actual operation
     # on a disposable copy before touching the user's edit mesh.
     trial = bm.copy()
     try:
         trial.verts.ensure_lookup_table()
-        kept = [trial.verts[v.index] for v in source if v in pairs]
+        removed = set(remove)
+        kept = [trial.verts[v.index] for v in source if v not in removed]
         fixed = [trial.verts[v.index] for v in target]
+        doomed = {trial.verts[v.index] for v in remove}
+        layers = list(trial.loops.layers.uv.values())
+        before = {}
+        if layers:
+            affected = {neighbor for v in doomed for face in v.link_faces for neighbor in face.verts}
+            before = {v: corner_uvs(v, layers) for v in affected - doomed}
         bmesh.ops.dissolve_verts(trial, verts=[trial.verts[v.index] for v in remove])
+        if any(not v.is_valid or corner_uvs(v, layers) != values for v, values in before.items()):
+            return False, "Dissolve would change UV coordinates or pins on surviving vertices"
         if len(trial.verts) != len(bm.verts) - len(remove):
             return False, "Dissolve would remove vertices outside the reduction"
         for chain in (kept, fixed):
@@ -402,9 +480,13 @@ def reduce_loops_cmd(context):
             ends = chain[1:] + (chain[:1] if closed else [])
             if any(trial.edges.get((a, b)) is None for a, b in zip(chain, ends)):
                 return False, "Dissolve would break a seam edge"
+    except (RuntimeError, ValueError) as exc:
+        return False, f"Cannot dissolve this selection: {exc}"
     finally:
         trial.free()
     bmesh.ops.dissolve_verts(bm, verts=remove)
+    for a, b in marked:
+        bm.edges.get((a, b)).seam = True
     # Carry the fixed side across the Reduce -> Align workflow, including edge mode.
     for original in (source, target):
         chain = [v for v in original if v.is_valid]

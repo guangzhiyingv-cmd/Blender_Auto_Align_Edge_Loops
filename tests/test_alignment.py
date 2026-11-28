@@ -81,6 +81,90 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(bpy.ops.mesh.auto_align_loops(), {'FINISHED'})
         self.assertEqual({tuple(v.co) for v in source}, {tuple(v.co) for v in target})
 
+    def uv_fixture(self, per_face=False):
+        obj, bm = self.mesh(circle(8, 0), circle(4, 0.05))
+        for name in ("Base", "Atlas"):
+            bm.loops.layers.uv.new(name)
+        bm.verts.ensure_lookup_table()
+        bm.faces.index_update()
+        for face in bm.faces:
+            for corner in face.loops:
+                co = corner.vert.co
+                for name in ("Base", "Atlas"):
+                    uv = corner[bm.loops.layers.uv[name]]
+                    tile = 0
+                    if name == "Atlas":
+                        tile = face.index if per_face else int(1 <= face.index < 5)
+                    uv.uv = (tile + co.x * 0.2, co.y * 0.3)
+        return obj, bm
+
+    @staticmethod
+    def uv_values(v, layer):
+        return {(tuple(loop[layer].uv), loop[layer].pin_uv) for loop in v.link_loops}
+
+    def test_nonactive_uv_islands_survive_reduction(self):
+        obj, bm = self.uv_fixture()
+        self.assertEqual(obj.data.uv_layers.active.name, 'Base')
+        original = list(bm.verts)
+        layers = list(bm.loops.layers.uv.values())
+        before = [[self.uv_values(v, layer) for layer in layers] for v in original]
+        self.assertEqual(bpy.ops.mesh.reduce_loop_a(), {'FINISHED'})
+        self.assertEqual(len(bm.verts), len(original) - 4)
+        for i in (1, 5):
+            self.assertTrue(original[i].is_valid, f"UV split at source vertex {i} disappeared")
+        for i, v in enumerate(original):
+            if v.is_valid:
+                self.assertEqual([self.uv_values(v, layer) for layer in layers], before[i])
+
+        # Every new face must still sample one tile, including corners at the cut.
+        atlas = bm.loops.layers.uv["Atlas"]
+        for face in bm.faces:
+            tiles = {round(loop[atlas].uv.x - loop.vert.co.x * 0.2) for loop in face.loops}
+            self.assertEqual(len(tiles), 1)
+
+    def test_uv_pin_and_marked_edges_survive_reduction(self):
+        _, bm = self.mesh(circle(8, 0), circle(4, 0.05))
+        bm.loops.layers.uv.new("Pinned")
+        layer = bm.loops.layers.uv["Pinned"]
+        bm.verts.ensure_lookup_table()
+        ring = list(bm.verts)[:8]
+        pin = ring[1]
+        for loop in pin.link_loops:
+            loop[layer].pin_uv = True
+        for i, a in enumerate(ring):
+            bm.edges.get((a, ring[(i + 1) % len(ring)])).seam = True
+        branch = bm.edges.get((ring[5], bm.verts[13]))
+        branch.seam = True
+        self.assertEqual(bpy.ops.mesh.reduce_loop_a(), {'FINISHED'})
+        self.assertTrue(pin.is_valid and all(loop[layer].pin_uv for loop in pin.link_loops))
+        self.assertTrue(branch.is_valid and branch.seam)
+        kept = [v for v in ring if v.is_valid]
+        self.assertEqual(len(kept), 4)
+        self.assertTrue(all(bm.edges.get((a, b)).seam for a, b in zip(kept, kept[1:] + kept[:1])))
+
+    def test_open_chain_keeps_marked_segment_endpoints(self):
+        a = [(i, 0, 0) for i in range(8)]
+        b = [(i, 0, 1) for i in (0, 2, 5, 7)]
+        _, bm = self.mesh(a, b, closed=False)
+        ring = list(bm.verts)[:8]
+        for i in range(1, 4):
+            bm.edges.get((ring[i], ring[i + 1])).seam = True
+        self.assertEqual(bpy.ops.mesh.reduce_loop_a(), {'FINISHED'})
+        kept = [v for v in ring if v.is_valid]
+        self.assertEqual(kept, [ring[i] for i in (0, 1, 4, 7)])
+        marks = [bm.edges.get((a, b)).seam for a, b in zip(kept, kept[1:])]
+        self.assertEqual(marks, [False, True, False])
+
+    def test_uv_conflict_leaves_selection_and_mesh_intact(self):
+        obj, bm = self.uv_fixture(per_face=True)
+        before = [(v, v.select, tuple(v.co)) for v in bm.verts]
+        faces = [(f, tuple(f.verts)) for f in bm.faces]
+        ok, reason = addon.core.reduce_loops_cmd(bpy.context)
+        self.assertFalse(ok)
+        self.assertIn("UV", reason)
+        self.assertEqual(before, [(v, v.select, tuple(v.co)) for v in bm.verts])
+        self.assertEqual(faces, [(f, tuple(f.verts)) for f in bm.faces])
+
     def test_invalid_selection_does_not_mutate(self):
         _, bm = self.mesh(circle(8, 0), circle(4, 0.05))
         bm.verts[8].select_set(True)
